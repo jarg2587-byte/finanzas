@@ -11,7 +11,6 @@
 <meta name="theme-color" content="#1E232B">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="manifest" href="manifest.webmanifest">
-
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
 <style>
@@ -98,6 +97,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:20;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-weight:500;max-width:calc(100% - 32px);text-align:center}
 .edit{display:grid;grid-template-columns:minmax(0,1fr) 128px 34px;gap:6px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}
 .edit:first-child{border-top:0}
+.edit input[readonly]{opacity:.65}
 .edit.debt{grid-template-columns:minmax(0,1.3fr) minmax(0,.7fr) minmax(0,1fr) 34px}
 .edit.debt .dname{grid-column:1/-1}
 .edit.debt label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;min-width:0}
@@ -251,6 +251,7 @@ const SAMPLE_PLAN = {
   ],
 };
 
+
 const S = {
   db: null, dbState: 'loading', local: false, plan: null,
   month: curMonth(), mdoc: { received:{}, paid:{}, parts:{} }, movs: [],
@@ -386,7 +387,7 @@ function viewFijos(c){
     const meta = f.amount ? (over ? `Te pasaste del tope por ${fmt(s.sum - f.amount)}. Sale del margen del mes.` : `Cuentan para el tope ${fmt(s.sum)} de ${fmt(f.amount)} · ${s.complete ? 'sobraron ' + fmt(f.amount - s.sum) : 'quedan ' + fmt(f.amount - s.sum) + ' para lo pendiente'}`) : 'Sin tope: el cierre proyectado solo cuenta lo ya pagado.';
     const carryNote = s.carry ? `<div class="meta">Compras con tarjeta del mes pasado, ya contadas en tus sobres: ${fmt(s.carry)}. ${s.applied ? `De lo que pagaste, ${fmt(s.applied)} corresponde a esas compras y no se cuenta otra vez.` : ''}${s.carry > s.applied ? ` Faltan ${fmt(s.carry - s.applied)} por pagar de esas compras.` : ''}</div>` : '';
     return `<div class="row"><div class="name">${esc(f.name)}</div>${pill}<div class="meta">${meta}</div>${carryNote}</div>`
-      + f.parts.map(x => itemRow('prt', { id: f.id + '.' + x.id, name: x.name, amount: 0 }, s.pp[x.id])).join('');
+      + f.parts.map(x => itemRow('prt', { id: f.id + '.' + x.id, name: x.name, amount: x.amount || 0 }, s.pp[x.id])).join('');
   }).join('');
   return `<section class="view">
     <p class="note">Toca un rubro para marcarlo. Si el valor real fue distinto, cámbialo antes de marcar.</p>
@@ -494,14 +495,17 @@ function viewReporte(c){
   </section>`;
 }
 
+// Suma de los valores de cada tarjeta. Si alguna tiene valor, el total del rubro es esa suma.
+function partsSum(x){ return (x.parts || []).reduce((a,q) => a + (q.amount || 0), 0); }
+function syncParts(x){ const t = partsSum(x); if (t > 0) x.amount = t; return t; }
 function editList(arr, key, withKind){
   return arr.map((x,i) => `<div class="edit">
     <input data-p="${key}" data-i="${i}" data-f="name" value="${esc(x.name)}" aria-label="Nombre">
-    <input data-p="${key}" data-i="${i}" data-f="amount" class="num" inputmode="numeric" value="${(x.amount||0).toLocaleString('es-CO')}" aria-label="Monto">
+    <input id="tot-${key}-${i}" data-p="${key}" data-i="${i}" data-f="amount" class="num" inputmode="numeric" value="${(x.amount||0).toLocaleString('es-CO')}" aria-label="Monto"${x.parts && partsSum(x) > 0 ? ' readonly title="Suma de las tarjetas"' : ''}>
     <button class="x" data-pdel="${key}" data-i="${i}" aria-label="Quitar">×</button>
     ${withKind && !x.parts ? `<label class="note" style="grid-column:1/-1;display:flex;gap:6px;align-items:center"><input type="checkbox" data-p="${key}" data-i="${i}" data-f="kind" ${x.kind==='ahorro'?'checked':''}> Es ahorro</label>` : ''}
-    ${x.parts ? `<div class="note" style="grid-column:1/-1">Tope del mes (arriba). Se registra por separado en cada una:</div>
-      ${x.parts.map((q,j) => `<input data-p="${key}" data-i="${i}" data-part="${j}" data-f="pname" value="${esc(q.name)}" aria-label="Nombre" style="grid-column:1/3"><button class="x" data-partdel="${i}:${j}" aria-label="Quitar ${esc(q.name)}">×</button>`).join('')}
+    ${x.parts ? `<div class="note" style="grid-column:1/-1">Valor de cada una. El total de arriba es la suma${partsSum(x) > 0 ? '' : ' (mientras ninguna tenga valor, el total se edita a mano)'}:</div>
+      ${x.parts.map((q,j) => `<input data-p="${key}" data-i="${i}" data-part="${j}" data-f="pname" value="${esc(q.name)}" aria-label="Nombre"><input data-p="${key}" data-i="${i}" data-part="${j}" data-f="pamount" class="num" inputmode="numeric" value="${q.amount ? q.amount.toLocaleString('es-CO') : ''}" placeholder="0" aria-label="Valor ${esc(q.name)}"><button class="x" data-partdel="${i}:${j}" aria-label="Quitar ${esc(q.name)}">×</button>`).join('')}
       <button class="btn ghost small" data-partadd="${i}" style="grid-column:1/-1;justify-self:start">+ Agregar</button>` : ''}
   </div>`).join('');
 }
@@ -602,7 +606,7 @@ document.addEventListener('click', e => {
   if (d.padd) { S.planDraft = S.planDraft || structuredClone(S.plan); const item = { id: d.padd.slice(0,3) + '-' + uid(), name: 'Nuevo', amount: 0 }; if (d.padd === 'fixed') item.kind = 'obligacion'; S.planDraft[d.padd].push(item); render(); return; }
   if (d.pdel) { S.planDraft = S.planDraft || structuredClone(S.plan); S.planDraft[d.pdel].splice(Number(d.i), 1); render(); return; }
   if (d.partadd) { S.planDraft = S.planDraft || structuredClone(S.plan); S.planDraft.fixed[Number(d.partadd)].parts.push({ id: 'p-' + uid(), name: 'Nueva' }); render(); return; }
-  if (d.partdel) { S.planDraft = S.planDraft || structuredClone(S.plan); const [i,j] = d.partdel.split(':').map(Number); S.planDraft.fixed[i].parts.splice(j,1); render(); return; }
+  if (d.partdel) { S.planDraft = S.planDraft || structuredClone(S.plan); const [i,j] = d.partdel.split(':').map(Number); S.planDraft.fixed[i].parts.splice(j,1); syncParts(S.planDraft.fixed[i]); render(); return; }
   if ('psave' in d) { S.plan = S.planDraft; S.planDraft = null; writePlan(S.plan); render(); toast('Plan guardado'); return; }
   if ('pcancel' in d) { S.planDraft = null; render(); return; }
   if ('newplan' in d) { S.plan = { incomes:[], fixed:[], envelopes:[], debts:[] }; writePlan(S.plan); S.tab = 'plan'; render(); return; }
@@ -644,6 +648,7 @@ document.addEventListener('input', e => {
     S.planDraft = S.planDraft || structuredClone(S.plan);
     const it = S.planDraft[d.p][Number(d.i)];
     if (d.f === 'pname') it.parts[Number(d.part)].name = el.value;
+    else if (d.f === 'pamount') { it.parts[Number(d.part)].amount = parseAmt(el.value); const t = syncParts(it); const tot = document.getElementById('tot-' + d.p + '-' + d.i); if (tot) { if (t > 0) { tot.value = t.toLocaleString('es-CO'); tot.readOnly = true; } else tot.readOnly = false; } }
     else if (d.f === 'amount') it.amount = parseAmt(el.value); else if (d.f === 'kind') it.kind = el.checked ? 'ahorro' : 'obligacion'; else it.name = el.value;
     showDirty(); return;
   }
