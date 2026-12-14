@@ -266,11 +266,14 @@ function toast(msg){ const t = $('#toast'); t.textContent = msg; t.hidden = fals
 /* ---------- cálculos ---------- */
 // Estado de un pago fijo. Si tiene "parts" (p. ej. varias tarjetas), suma cada una y descuenta
 // las compras con tarjeta del mes anterior, que ya se contaron en los sobres.
+// ¿Es el rubro de tarjetas? Solo ahí se descuentan las compras con tarjeta del mes anterior.
+// Otros rubros divididos (p. ej. servicios públicos) solo suman sus partes.
+function isCards(f){ return !!(f.parts && f.parts.length) && (f.cards ?? f.id === 'fix-tarjetas'); }
 function fixState(f){
   if (f.parts && f.parts.length) {
     const pp = (S.mdoc.parts || {})[f.id] || {};
     const raw = f.parts.reduce((a,x) => a + (pp[x.id] || 0), 0);
-    const tcPrev = S.prevMovs.filter(m => m.type === 'gasto' && m.pay === 'tc' && !m.refi);
+    const tcPrev = !isCards(f) ? [] : S.prevMovs.filter(m => m.type === 'gasto' && m.pay === 'tc' && !m.refi);
     const ids = new Set(f.parts.map(x => x.id));
     const carryBy = {}; let carryLoose = 0;
     tcPrev.forEach(m => { if (m.card && ids.has(m.card)) carryBy[m.card] = (carryBy[m.card] || 0) + m.amount; else carryLoose += m.amount; });
@@ -458,8 +461,8 @@ function viewReporte(c){
   const used = new Set(GROUPS.flatMap(g => g.ids));
   const fixedGroups = [
     ...GROUPS.map(g => ({ name: g.name, fs: c.p.fixed.filter(f => g.ids.includes(f.id)) })),
-    { name: 'Tarjetas', fs: c.p.fixed.filter(f => f.parts && f.parts.length) },
-    { name: 'Otros fijos', fs: c.p.fixed.filter(f => !used.has(f.id) && !(f.parts && f.parts.length)) },
+    { name: 'Tarjetas', fs: c.p.fixed.filter(f => isCards(f)) },
+    { name: 'Otros fijos', fs: c.p.fixed.filter(f => !used.has(f.id) && !isCards(f)) },
   ].map(g => { const parts = g.fs.map(f => ({ n: f.name, v: c.st[f.id].sum })); return { k: 'fx-' + g.name, name: g.name, v: parts.reduce((a,x) => a + x.v, 0), fixed: true, detail: parts.filter(x => x.v).map(x => `${x.n} ${fmt(x.v)}`).join(' · ') || g.fs.map(f => f.name).join(', ') }; }).filter(g => g.fs?.length !== 0 && (g.v > 0 || g.name !== 'Otros fijos'));
   items.push(...fixedGroups.filter(g => g.v > 0));
   items.sort((a, b) => b.v - a.v);
@@ -495,15 +498,16 @@ function viewReporte(c){
   </section>`;
 }
 
-// Suma de los valores de cada tarjeta. Si alguna tiene valor, el total del rubro es esa suma.
+// Suma de los valores de cada parte (tarjetas, servicios…). Si alguna tiene valor, el total del rubro es esa suma.
 function partsSum(x){ return (x.parts || []).reduce((a,q) => a + (q.amount || 0), 0); }
 function syncParts(x){ const t = partsSum(x); if (t > 0) x.amount = t; return t; }
 function editList(arr, key, withKind){
   return arr.map((x,i) => `<div class="edit">
     <input data-p="${key}" data-i="${i}" data-f="name" value="${esc(x.name)}" aria-label="Nombre">
-    <input id="tot-${key}-${i}" data-p="${key}" data-i="${i}" data-f="amount" class="num" inputmode="numeric" value="${(x.amount||0).toLocaleString('es-CO')}" aria-label="Monto"${x.parts && partsSum(x) > 0 ? ' readonly title="Suma de las tarjetas"' : ''}>
+    <input id="tot-${key}-${i}" data-p="${key}" data-i="${i}" data-f="amount" class="num" inputmode="numeric" value="${(x.amount||0).toLocaleString('es-CO')}" aria-label="Monto"${x.parts && partsSum(x) > 0 ? ' readonly title="Suma de las partes"' : ''}>
     <button class="x" data-pdel="${key}" data-i="${i}" aria-label="Quitar">×</button>
     ${withKind && !x.parts ? `<label class="note" style="grid-column:1/-1;display:flex;gap:6px;align-items:center"><input type="checkbox" data-p="${key}" data-i="${i}" data-f="kind" ${x.kind==='ahorro'?'checked':''}> Es ahorro</label>` : ''}
+    ${withKind && !x.parts ? `<button class="btn ghost small" data-psplit="${i}" style="grid-column:1/-1;justify-self:start">Dividir en varios</button>` : ''}
     ${x.parts ? `<div class="note" style="grid-column:1/-1">Valor de cada una. El total de arriba es la suma${partsSum(x) > 0 ? '' : ' (mientras ninguna tenga valor, el total se edita a mano)'}:</div>
       ${x.parts.map((q,j) => `<input data-p="${key}" data-i="${i}" data-part="${j}" data-f="pname" value="${esc(q.name)}" aria-label="Nombre"><input data-p="${key}" data-i="${i}" data-part="${j}" data-f="pamount" class="num" inputmode="numeric" value="${q.amount ? q.amount.toLocaleString('es-CO') : ''}" placeholder="0" aria-label="Valor ${esc(q.name)}"><button class="x" data-partdel="${i}:${j}" aria-label="Quitar ${esc(q.name)}">×</button>`).join('')}
       <button class="btn ghost small" data-partadd="${i}" style="grid-column:1/-1;justify-self:start">+ Agregar</button>` : ''}
@@ -605,6 +609,7 @@ document.addEventListener('click', e => {
   // plan
   if (d.padd) { S.planDraft = S.planDraft || structuredClone(S.plan); const item = { id: d.padd.slice(0,3) + '-' + uid(), name: 'Nuevo', amount: 0 }; if (d.padd === 'fixed') item.kind = 'obligacion'; S.planDraft[d.padd].push(item); render(); return; }
   if (d.pdel) { S.planDraft = S.planDraft || structuredClone(S.plan); S.planDraft[d.pdel].splice(Number(d.i), 1); render(); return; }
+  if (d.psplit) { S.planDraft = S.planDraft || structuredClone(S.plan); const f = S.planDraft.fixed[Number(d.psplit)]; f.parts = [{ id: 'p-' + uid(), name: 'Nueva' }]; f.cards = false; render(); return; }
   if (d.partadd) { S.planDraft = S.planDraft || structuredClone(S.plan); S.planDraft.fixed[Number(d.partadd)].parts.push({ id: 'p-' + uid(), name: 'Nueva' }); render(); return; }
   if (d.partdel) { S.planDraft = S.planDraft || structuredClone(S.plan); const [i,j] = d.partdel.split(':').map(Number); S.planDraft.fixed[i].parts.splice(j,1); syncParts(S.planDraft.fixed[i]); render(); return; }
   if ('psave' in d) { S.plan = S.planDraft; S.planDraft = null; writePlan(S.plan); render(); toast('Plan guardado'); return; }
@@ -672,7 +677,7 @@ $('#fab').onclick = openSheet; $('#cancel').onclick = closeSheet; $('#scrim').on
 $('#amt').addEventListener('input', e => { const v = parseAmt(e.target.value); e.target.value = v ? '$' + v.toLocaleString('es-CO') : ''; });
 document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => { const add = Number(b.dataset.add); const v = add ? parseAmt($('#amt').value) + add : 0; $('#amt').value = v ? '$' + v.toLocaleString('es-CO') : ''; });
 $('#cats').addEventListener('click', e => { const b = e.target.closest('[data-cat]'); if (!b) return; S.cat = b.dataset.cat; store.set('cat', S.cat); renderCats(); });
-function tcParts(){ const g = (S.plan?.fixed || []).find(f => f.parts && f.parts.length); return g ? g.parts : []; }
+function tcParts(){ const g = (S.plan?.fixed || []).find(f => isCards(f)); return g ? g.parts : []; }
 function renderCards(){ const box = $('#cards'); box.hidden = S.pay !== 'tc'; if (S.pay !== 'tc') return; const cards = tcParts(); if (!cards.some(x => x.id === S.card)) S.card = cards[0]?.id || null; box.innerHTML = cards.map(x => `<button type="button" class="chip" data-card="${x.id}" aria-pressed="${S.card===x.id}">${esc(x.name)}</button>`).join(''); }
 function setPay(v){ S.pay = v; $('#pDeb').setAttribute('aria-pressed', String(v==='debito')); $('#pTc').setAttribute('aria-pressed', String(v==='tc')); renderCards(); }
 $('#pDeb').onclick = () => setPay('debito'); $('#pTc').onclick = () => setPay('tc');
