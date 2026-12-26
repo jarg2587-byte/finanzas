@@ -98,9 +98,9 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
 .edit{display:grid;grid-template-columns:minmax(0,1fr) 128px 34px;gap:6px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}
 .edit:first-child{border-top:0}
 .edit input[readonly]{opacity:.65}
-.edit.debt{grid-template-columns:minmax(0,1.3fr) minmax(0,.7fr) minmax(0,1fr) 34px}
-.edit.debt .dname{grid-column:1/-1}
-.edit.debt label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;min-width:0}
+.edit.cardcfg{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.edit.cardcfg .dname{grid-column:1/-1;font-weight:600}
+.edit.cardcfg label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;min-width:0}
 .edit .x{border:0;background:transparent;color:var(--muted);font-size:20px;cursor:pointer}
 .stack{display:flex;height:16px;border-radius:99px;overflow:hidden;background:var(--line)}
 .stack i{display:block;height:100%}
@@ -128,12 +128,12 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="hoy" aria-selected="true">Hoy</button>
     <button role="tab" data-tab="fijos" aria-selected="false">Fijos</button>
-    <button role="tab" data-tab="deudas" aria-selected="false">Deudas</button>
+    <button role="tab" data-tab="tarjetas" aria-selected="false">Tarjetas</button>
     <button role="tab" data-tab="movs" aria-selected="false">Movimientos</button>
     <button role="tab" data-tab="reporte" aria-selected="false">Reporte</button>
     <button role="tab" data-tab="plan" aria-selected="false">Plan</button>
   </nav>
-  <main id="main"><section class="view"><div class="card"><div class="empty">Cargando la libreta… Aquí verás cuánto te queda en cada sobre, lo que falta por pagar y tus deudas.</div></div></section></main>
+  <main id="main"><section class="view"><div class="card"><div class="empty">Cargando la libreta… Aquí verás cuánto te queda en cada sobre, lo que falta por pagar y tus tarjetas.</div></div></section></main>
 </div>
 
 <button class="fab" id="fab">+ Registrar</button>
@@ -256,39 +256,53 @@ const S = {
   db: null, dbState: 'loading', local: false, plan: null,
   month: curMonth(), mdoc: { received:{}, paid:{}, parts:{} }, movs: [],
   tab: store.get('tab') || 'hoy', open: null, draftAmt: {},
-  planDraft: null, debtDraft: null, confirmDel: null,
-  type: 'gasto', cat: store.get('cat') || null, pay: 'debito', card: null, prevMovs: [],
+  planDraft: null, cardDraft: null, cardOff: 1, confirmDel: null,
+  type: 'gasto', cat: store.get('cat') || null, pay: 'debito', card: null, tcMovs: [],
 };
-let unsubMonth = null, unsubMovs = null, unsubPrev = null;
+let unsubMonth = null, unsubMovs = null, unsubTc = null;
 
 function toast(msg){ const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, 2600); }
 
 /* ---------- cálculos ---------- */
-// Estado de un pago fijo. Si tiene "parts" (p. ej. varias tarjetas), suma cada una y descuenta
-// las compras con tarjeta del mes anterior, que ya se contaron en los sobres.
-// ¿Es el rubro de tarjetas? Solo ahí se descuentan las compras con tarjeta del mes anterior.
-// Otros rubros divididos (p. ej. servicios públicos) solo suman sus partes.
+// Tarjetas: cada compra se paga según la fecha de corte. Hasta el día de corte (incluido) se paga el mes
+// siguiente; después del corte, el mes subsiguiente. La compra cuenta en el mes en que se paga, no en el que se hace.
+// plan.cards = { cfg:{ id:{ cut, from } }, usd, months:{ 'AAAA-MM':{ id:{ cop, usd, ext } } } }
+function payMonth(date, cut){ const m = date.slice(0,7); return shiftMonth(m, Number(date.slice(8,10)) <= Math.min(cut, daysIn(m)) ? 1 : 2); }
+function cardCut(id){ return S.plan?.cards?.cfg?.[id]?.cut || 0; }
+// Lo que se paga de una tarjeta en un mes; null si aún no tiene fecha de corte o el mes es anterior a usarla.
+function cardDue(id, month){
+  const k = S.plan?.cards || {}, cfg = k.cfg?.[id];
+  if (!cfg || !cfg.cut || month < cfg.from) return null;
+  const m = k.months?.[month]?.[id] || {};
+  const list = S.tcMovs.filter(x => x.card === id && payMonth(x.date, cfg.cut) === month);
+  const compras = list.reduce((a,x) => a + x.amount, 0);
+  const previa = (m.cop || 0) + (m.usd || 0) * (k.usd || 0);
+  return { list, compras, previa, ext: m.ext ?? null, total: Math.round(m.ext ?? (previa + compras)), sinTasa: !!m.usd && !k.usd && m.ext == null };
+}
+function cardsMonth(month){
+  const by = tcParts().map(x => ({ id: x.id, name: x.name, due: cardDue(x.id, month) }));
+  return { month, by, total: by.reduce((a,x) => a + (x.due ? x.due.total : 0), 0), any: by.some(x => x.due), sinTasa: by.some(x => x.due && x.due.sinTasa) };
+}
+const mesCorto = m => monthName(m).split(' ')[0].toLowerCase();
+
+// ¿Es el rubro de tarjetas? Otros rubros divididos (p. ej. servicios públicos) solo suman sus partes.
 function isCards(f){ return !!(f.parts && f.parts.length) && (f.cards ?? f.id === 'fix-tarjetas'); }
 function fixState(f){
   if (f.parts && f.parts.length) {
     const pp = (S.mdoc.parts || {})[f.id] || {};
     const raw = f.parts.reduce((a,x) => a + (pp[x.id] || 0), 0);
-    const tcPrev = !isCards(f) ? [] : S.prevMovs.filter(m => m.type === 'gasto' && m.pay === 'tc' && !m.refi);
-    const ids = new Set(f.parts.map(x => x.id));
-    const carryBy = {}; let carryLoose = 0;
-    tcPrev.forEach(m => { if (m.card && ids.has(m.card)) carryBy[m.card] = (carryBy[m.card] || 0) + m.amount; else carryLoose += m.amount; });
-    const carry = tcPrev.reduce((a,m) => a + m.amount, 0);
-    const eff = f.parts.reduce((a,x) => a + Math.max(0, (pp[x.id] || 0) - (carryBy[x.id] || 0)), 0);
-    const sum = Math.max(0, eff - carryLoose);
-    return { raw, carry, applied: raw - sum, carryBy, sum, complete: f.parts.every(x => pp[x.id] != null), any: f.parts.some(x => pp[x.id] != null), pp };
+    const due = {}; if (isCards(f)) f.parts.forEach(x => { const u = cardDue(x.id, S.month); if (u) due[x.id] = u.total; });
+    const listo = x => pp[x.id] != null || due[x.id] === 0;
+    return { raw, sum: raw, due, porFecha: Object.keys(due).length > 0, complete: f.parts.every(listo), pp };
   }
   const v = (S.mdoc.paid || {})[f.id];
-  return { raw: v || 0, carry: 0, sum: v || 0, complete: v != null, any: v != null, pp: {} };
+  return { raw: v || 0, sum: v || 0, due: {}, porFecha: false, complete: v != null, pp: {} };
 }
 function calc(){
   const p = S.plan || { incomes:[], fixed:[], envelopes:[], debts:[] };
   const rec = S.mdoc.received || {}, paid = S.mdoc.paid || {};
-  const gastos = S.movs.filter(m => m.type === 'gasto');
+  const tcMes = S.movs.filter(m => m.type === 'gasto' && m.pay === 'tc').reduce((a,m) => a + m.amount, 0);
+  const gastos = S.movs.filter(m => m.type === 'gasto' && m.pay !== 'tc'); // las compras con tarjeta cuentan al pagarlas
   const extras = S.movs.filter(m => m.type === 'ingreso');
   const ingPlan = p.incomes.reduce((a,i) => a + i.amount, 0);
   const extraIng = extras.reduce((a,m) => a + m.amount, 0);
@@ -299,14 +313,13 @@ function calc(){
   // Lo que falta pagar de un fijo: si está dividido, el valor planeado de las partes sin marcar.
   const pendFijo = f => {
     const s = st[f.id]; if (s.complete) return 0;
-    const falta = (f.parts || []).filter(x => s.pp[x.id] == null).reduce((a,x) => a + (x.amount || 0), 0);
-    return falta || Math.max(0, f.amount - s.sum);
+    const falta = (f.parts || []).filter(x => s.pp[x.id] == null).reduce((a,x) => a + (s.due[x.id] ?? x.amount ?? 0), 0);
+    return s.porFecha ? falta : falta || Math.max(0, f.amount - s.sum);
   };
   const fijoPagado = p.fixed.reduce((a,f) => a + st[f.id].sum, 0);
   const porPagar = p.fixed.reduce((a,f) => a + pendFijo(f), 0);
   const fijoEsperado = fijoPagado + porPagar;
   const fijoSalida = p.fixed.reduce((a,f) => a + st[f.id].raw, 0);
-  const tcMes = gastos.filter(m => m.pay === 'tc').reduce((a,m) => a + m.amount, 0);
   const spentBy = {}; gastos.forEach(m => spentBy[m.cat] = (spentBy[m.cat]||0) + m.amount);
   const envIds = new Set(p.envelopes.map(e => e.id));
   const sinSobre = gastos.filter(m => !envIds.has(m.cat)).reduce((a,m) => a + m.amount, 0);
@@ -315,7 +328,7 @@ function calc(){
   const envComprometido = env.reduce((a,e) => a + Math.max(e.amount, e.spent), 0);
   const gastado = gastos.reduce((a,m) => a + m.amount, 0);
   const cierre = ingEsperado - fijoEsperado - envComprometido - sinSobre;
-  const caja = ingRecib - fijoSalida - (gastado - tcMes);
+  const caja = ingRecib - fijoSalida - gastado;
   const isCur = S.month === curMonth();
   const dim = daysIn(S.month);
   const dayNow = isCur ? new Date().getDate() : (S.month < curMonth() ? dim : 0);
@@ -323,7 +336,7 @@ function calc(){
   const envPos = env.reduce((a,e) => a + Math.max(0, e.left), 0);
   const envOver = env.reduce((a,e) => a + Math.max(0, -e.left), 0);
   const envLeft = envPos - envOver; // disponible real: saldo de unos sobres menos lo que se pasaron otros
-  // Dinero libre: lo que entra menos fijos (pagados y pendientes) menos lo gastado, incluidas compras con tarjeta.
+  // Dinero libre: lo que entra menos fijos (pagados y pendientes) menos lo gastado.
   const porRecibir = p.incomes.reduce((a,i) => a + (rec[i.id] == null ? i.amount : 0), 0);
   const libre = ingEsperado - fijoEsperado - gastado;
   const real = Math.min(envLeft, libre); // nunca más de lo que hay, ni más de lo que dicen los sobres
@@ -338,7 +351,7 @@ function calc(){
   const ahorroItems = p.fixed.filter(f => f.kind === 'ahorro');
   const ahorroPlan = ahorroItems.reduce((a,f) => a + f.amount, 0);
   const ahorroHecho = ahorroItems.reduce((a,f) => a + (paid[f.id] || 0), 0);
-  return { p, rec, paid, st, tcMes, ingPlan, ingRecib, ingEsperado, extraIng, fijoPlan, fijoEsperado, fijoPagado, env, envPlan, sinSobre, gastado, cierre, caja, dim, dayNow, daysLeft, envLeft, perDay, ahorroPlan, ahorroHecho, isCur, envPos, envOver, pendFijo, porPagar, porRecibir, libre, real, falta, motivos };
+  return { p, rec, paid, st, tcMes, ingPlan, ingRecib, ingEsperado, extraIng, fijoPlan, fijoEsperado, fijoPagado, env, envPlan, sinSobre, gastado, cierre, caja, dim, dayNow, daysLeft, envLeft, perDay, ahorroPlan, ahorroHecho, isCur, envPos, envOver, pendFijo, porPagar, porRecibir, libre, real, falta, motivos, tcNext: cardsMonth(shiftMonth(S.month, 1)), tcNext2: cardsMonth(shiftMonth(S.month, 2)) };
 }
 
 /* ---------- vistas ---------- */
@@ -366,7 +379,7 @@ function viewHoy(c){
       <div class="tile"><div class="lbl">Ahorro del mes</div><div class="val num">${fmt(c.ahorroHecho)}</div><div class="hint">de ${fmt(c.ahorroPlan)}</div></div>
       <div class="tile"><div class="lbl">Caja estimada</div><div class="val num">${fmt(c.caja)}</div><div class="hint">recibido − pagado − gastado</div></div>
     </div>
-    ${c.tcMes ? `<div class="callout"><strong>Compras con tarjeta este mes: ${fmt(c.tcMes)}.</strong> Ya salieron de tus sobres. Aparta ese valor hoy en un bolsillo y paga la tarjeta completa cuando llegue el extracto, sin diferir. El próximo mes la app lo descuenta del pago de esa tarjeta para no contarlo dos veces.</div>` : ''}
+    ${c.tcNext.total || c.tcNext2.total ? `<div class="callout"><strong>Ya tienes comprometidos en tarjetas ${fmt(c.tcNext.total)} para ${mesCorto(c.tcNext.month)} y ${fmt(c.tcNext2.total)} para ${mesCorto(c.tcNext2.month)}.</strong> No salen del dinero de este mes. El detalle está en Tarjetas.</div>` : ''}
     ${c.sinSobre ? `<div class="callout"><strong>Gastos sin sobre: ${fmt(c.sinSobre)}.</strong> Salen directo del margen. Si se repiten, crea un sobre en Plan.</div>` : ''}
     ${c.daysLeft && c.falta ? `<div class="callout"><strong>Tus sobres dicen ${fmt(c.envLeft)}, pero te faltan ${fmt(c.falta)} para cubrirlos.</strong> En Reporte ves de dónde sale la diferencia.</div>` : ''}
     ${c.cierre < 0 && !(c.daysLeft && c.falta) ? `<div class="callout"><strong>El plan no cierra.</strong> Faltan ${fmt(-c.cierre)} este mes. Revisa si falta un ingreso por recibir o baja algún sobre.</div>` : ''}
@@ -404,12 +417,12 @@ function viewFijos(c){
   const fix = c.p.fixed.map(f => {
     if (!(f.parts && f.parts.length)) return itemRow('fix', f, c.paid[f.id]);
     const s = c.st[f.id];
-    const over = f.amount && s.sum > f.amount;
+    const over = !s.porFecha && f.amount && s.sum > f.amount;
     const pill = `<span class="pill ${over ? 'warn' : (s.complete ? 'ok' : 'mute')}">Pagaste ${fmt(s.raw)}</span>`;
-    const meta = f.amount ? (over ? `Te pasaste del tope por ${fmt(s.sum - f.amount)}. Sale del margen del mes.` : `Cuentan para el tope ${fmt(s.sum)} de ${fmt(f.amount)} · ${s.complete ? 'sobraron ' + fmt(f.amount - s.sum) : 'quedan ' + fmt(f.amount - s.sum) + ' para lo pendiente'}`) : 'Sin tope: el cierre proyectado solo cuenta lo ya pagado.';
-    const carryNote = s.carry ? `<div class="meta">Compras con tarjeta del mes pasado, ya contadas en tus sobres: ${fmt(s.carry)}. ${s.applied ? `De lo que pagaste, ${fmt(s.applied)} corresponde a esas compras y no se cuenta otra vez.` : ''}${s.carry > s.applied ? ` Faltan ${fmt(s.carry - s.applied)} por pagar de esas compras.` : ''}</div>` : '';
-    return `<div class="row"><div class="name">${esc(f.name)}</div>${pill}<div class="meta">${meta}</div>${carryNote}</div>`
-      + f.parts.map(x => itemRow('prt', { id: f.id + '.' + x.id, name: x.name, amount: x.amount || 0 }, s.pp[x.id])).join('');
+    const meta = s.porFecha ? `Según tus compras y fechas de corte, este mes pagas ${fmt(s.sum + c.pendFijo(f))}. Si el extracto trae otro valor, cámbialo al marcar.`
+      : f.amount ? (over ? `Te pasaste del tope por ${fmt(s.sum - f.amount)}. Sale del margen del mes.` : `Cuentan para el tope ${fmt(s.sum)} de ${fmt(f.amount)} · ${s.complete ? 'sobraron ' + fmt(f.amount - s.sum) : 'quedan ' + fmt(f.amount - s.sum) + ' para lo pendiente'}`) : 'Sin tope: el cierre proyectado solo cuenta lo ya pagado.';
+    return `<div class="row"><div class="name">${esc(f.name)}</div>${pill}<div class="meta">${meta}</div></div>`
+      + f.parts.map(x => itemRow('prt', { id: f.id + '.' + x.id, name: x.name, amount: s.due[x.id] ?? x.amount ?? 0 }, s.pp[x.id])).join('');
   }).join('');
   return `<section class="view">
     <p class="note">Toca un rubro para marcarlo. Si el valor real fue distinto, cámbialo antes de marcar.</p>
@@ -420,31 +433,46 @@ function viewFijos(c){
   </section>`;
 }
 
-function viewDeudas(c){
+function viewTarjetas(c){
   if (!S.plan) return emptyPlan();
-  const d = S.debtDraft || c.p.debts || [];
-  const withData = d.filter(x => x.balance > 0);
-  const total = withData.reduce((a,x) => a + x.balance, 0);
-  const cuotas = d.reduce((a,x) => a + (x.payment||0), 0);
-  const order = [...withData].sort((a,b) => (b.rate||0) - (a.rate||0) || a.balance - b.balance);
-  const target = order[0];
-  const rows = d.map((x,i) => `<div class="edit debt">
-      <input class="dname" data-d="${i}" data-f="name" value="${esc(x.name)}" aria-label="Nombre de la deuda" style="font-weight:600">
-      <label>Saldo<input data-d="${i}" data-f="balance" class="num" inputmode="numeric" value="${x.balance ? x.balance.toLocaleString('es-CO') : ''}" placeholder="0"></label>
-      <label>% EA<input data-d="${i}" data-f="rate" class="num" inputmode="decimal" value="${x.rate || ''}" placeholder="0"></label>
-      <label>Cuota<input data-d="${i}" data-f="payment" class="num" inputmode="numeric" value="${x.payment ? x.payment.toLocaleString('es-CO') : ''}" placeholder="0"></label>
-      <button class="x" data-ddel="${i}" aria-label="Quitar ${esc(x.name)}" style="align-self:end">×</button></div>`).join('');
+  const cards = tcParts();
+  if (!cards.length) return `<section class="view"><div class="card"><div class="empty">No hay tarjetas. En Plan, crea un pago fijo llamado “Tarjetas de crédito” desde el plan de ejemplo.</div></div></section>`;
+  const ms = [0,1,2].map(k => cardsMonth(shiftMonth(S.month, k)));
+  const sel = ms[S.cardOff], k = S.cardDraft || S.plan.cards || {};
+  const cats = Object.fromEntries(c.p.envelopes.map(e => [e.id, e.name]));
+  const pagado = c.p.fixed.filter(isCards).reduce((a,f) => a + c.st[f.id].raw, 0);
+  const tiles = [
+    `<div class="tile"><div class="lbl">${esc(mesCorto(ms[0].month))}</div><div class="val num">${fmt(pagado || ms[0].total)}</div><div class="hint">${pagado ? 'ya pagado' : 'este mes'}</div></div>`,
+    `<div class="tile"><div class="lbl">${esc(mesCorto(ms[1].month))}</div><div class="val num">${fmt(ms[1].total)}</div><div class="hint">mes siguiente</div></div>`,
+    `<div class="tile"><div class="lbl">${esc(mesCorto(ms[2].month))}</div><div class="val num">${fmt(ms[2].total)}</div><div class="hint">mes posterior</div></div>`].join('');
+  const sinCorte = cards.filter(x => !cardCut(x.id));
+  const sueltas = S.tcMovs.filter(m => !m.card || !cardCut(m.card));
+  const chips = ms.map((m,i) => `<button type="button" class="chip" data-cardoff="${i}" aria-pressed="${S.cardOff===i}">${esc(monthName(m.month))}</button>`).join('');
+  const detail = sel.by.map(x => {
+    if (!x.due) return `<div class="row"><div class="name">${esc(x.name)}</div><span class="pill mute">${cardCut(x.id) ? 'Sin datos' : 'Falta el corte'}</span></div>`;
+    const u = x.due, p = [];
+    if (u.ext != null) p.push('Valor del extracto'); else { if (u.previa) p.push('deuda previa ' + fmt(u.previa)); p.push('compras registradas ' + fmt(u.compras)); }
+    return `<div class="row"><div class="name">${esc(x.name)}</div><div class="amt num">${fmt(u.total)}</div><div class="meta">Corte el ${cardCut(x.id)} · ${p.join(' + ')}</div></div>`
+      + [...u.list].sort((a,b) => b.date.localeCompare(a.date)).map(m => `<div class="row sub"><div class="name">${esc(m.note || cats[m.cat] || 'Compra')}</div><div class="amt num">${fmt(m.amount)}</div><div class="meta">${esc(m.date)}${m.note && cats[m.cat] ? ' · ' + esc(cats[m.cat]) : ''}${S.confirmDel === m.id ? ` · <button class="btn danger small" data-del="${m.id}">Sí, borrar</button> <button class="btn ghost small" data-nodel>No</button>` : ` · <button class="btn ghost small" data-askdel="${m.id}">Borrar</button>`}</div></div>`).join('');
+  }).join('');
+  const val = v => v == null || v === 0 ? '' : v.toLocaleString('es-CO');
+  const edit = cards.map(x => { const m = k.months?.[sel.month]?.[x.id] || {}; return `<div class="edit cardcfg"><div class="dname">${esc(x.name)}</div>
+      <label>Día de corte<input data-k="cut" data-card-id="${x.id}" class="num" inputmode="numeric" value="${k.cfg?.[x.id]?.cut || ''}" placeholder="Ej. 15"></label>
+      <label>Deuda previa $<input data-k="cop" data-card-id="${x.id}" class="num" inputmode="numeric" value="${val(m.cop)}" placeholder="0"></label>
+      <label>Deuda previa USD<input data-k="usd" data-card-id="${x.id}" class="num" inputmode="decimal" value="${val(m.usd)}" placeholder="0"></label>
+      <label>Extracto real $<input data-k="ext" data-card-id="${x.id}" class="num" inputmode="numeric" value="${m.ext != null ? m.ext.toLocaleString('es-CO') : ''}" placeholder="Al llegar"></label></div>`; }).join('');
   return `<section class="view">
-    <div class="tiles">
-      <div class="tile"><div class="lbl">Deuda total</div><div class="val num">${total ? fmt(total) : '—'}</div><div class="hint">${withData.length} de ${d.length} con saldo</div></div>
-      <div class="tile"><div class="lbl">Cuotas / mes</div><div class="val num">${cuotas ? fmt(cuotas) : '—'}</div></div>
-      <div class="tile"><div class="lbl">Atacar primero</div><div class="val">${target ? esc(target.name) : '—'}</div><div class="hint">${target ? (target.rate ? target.rate + '% EA' : 'sin tasa') : 'llena saldo y tasa'}</div></div>
-    </div>
-    <p class="note">Método avalancha: todo abono extra va a la deuda con la tasa más alta. Las demás reciben solo la cuota mínima. Con esto pagas menos intereses en total.</p>
-    ${d.some(x => !x.balance || !x.rate) ? `<div class="callout"><strong>Faltan datos.</strong> Llena el saldo y la tasa efectiva anual de cada deuda (está en el extracto o en la app del banco) para ver el orden de ataque real.</div>` : ''}
-    <div class="card">${rows || '<div class="empty">Sin deudas registradas.</div>'}</div>
-    <div class="actions"><button class="btn ghost" data-dadd>+ Agregar deuda</button>${S.debtDraft ? '<button class="btn" data-dsave>Guardar deudas</button><button class="btn ghost" data-dcancel>Descartar</button>' : ''}</div>
-    ${order.length ? `<h2>Orden de ataque</h2><div class="card">${order.map((x,i)=>`<div class="row"><div class="name">${i+1}. ${esc(x.name)}</div><div class="amt num">${fmt(x.balance)}</div><div class="meta">${x.rate ? x.rate + '% EA' : 'sin tasa'}${x.payment ? ' · cuota ' + fmt(x.payment) : ''}</div></div>`).join('')}</div>` : ''}
+    <div class="tiles">${tiles}</div>
+    ${sinCorte.length ? `<div class="callout"><strong>Falta la fecha de corte de ${sinCorte.map(x => esc(x.name)).join(', ')}.</strong> Ponla abajo para saber en qué mes se paga cada compra.</div>` : ''}
+    ${sueltas.length ? `<div class="callout"><strong>${fmt(sueltas.reduce((a,m) => a + m.amount, 0))} en compras sin mes de pago.</strong> Son de tarjetas sin fecha de corte.</div>` : ''}
+    ${ms.some(m => m.sinTasa) ? `<div class="callout"><strong>Falta el valor del dólar.</strong> La deuda en USD todavía no está sumada.</div>` : ''}
+    <div class="chips">${chips}</div>
+    <h2>Lo que pagas en ${esc(mesCorto(sel.month))}</h2>
+    <div class="card">${detail}<div class="sum"><span>Total</span><span class="num">${fmt(sel.total)}</span></div></div>
+    <h2>Cortes y deuda de ${esc(mesCorto(sel.month))}</h2>
+    <p class="note">Deuda previa: compras que no registraste aquí y se pagan en ${esc(mesCorto(sel.month))}. El extracto real, si lo escribes, reemplaza todo el cálculo de ese mes.</p>
+    <div class="card">${edit}<div class="edit cardcfg"><label>Valor del dólar $<input data-k="rate" class="num" inputmode="numeric" value="${val(k.usd)}" placeholder="0"></label></div></div>
+    ${S.cardDraft ? '<div class="actions"><button class="btn" data-ksave>Guardar tarjetas</button><button class="btn ghost" data-kcancel>Descartar</button></div>' : ''}
   </section>`;
 }
 
@@ -453,7 +481,7 @@ function viewMovs(c){
   const names = Object.fromEntries(c.p.envelopes.map(e => [e.id, e.name]));
   const list = [...S.movs].sort((a,b) => (b.date||'').localeCompare(a.date||'') || (b.ts||0) - (a.ts||0));
   const rows = list.map(m => `<div class="row">
-      <div class="name">${m.type==='ingreso' ? 'Ingreso extra' : esc(names[m.cat] || 'Sin sobre')}${m.pay === 'tc' ? ` <span class="pill warn">Tarjeta${m.cardName ? ' · ' + esc(m.cardName) : ''}</span>` : ''}</div>
+      <div class="name">${m.type==='ingreso' ? 'Ingreso extra' : esc(names[m.cat] || 'Sin sobre')}${m.pay === 'tc' ? ` <span class="pill warn">Tarjeta${m.cardName ? ' · ' + esc(m.cardName) : ''}${cardCut(m.card) ? ' · se paga en ' + mesCorto(payMonth(m.date, cardCut(m.card))) : ''}</span>` : ''}</div>
       <div class="amt num" style="color:var(--${m.type==='ingreso'?'ok':'ink'})">${m.type==='ingreso' ? '+' : '−'}${fmt(m.amount)}</div>
       <div class="meta">${esc(m.date)}${m.note ? ' · ' + esc(m.note) : ''}
         ${S.confirmDel === m.id ? ` · <button class="btn danger small" data-del="${m.id}">Sí, borrar</button> <button class="btn ghost small" data-nodel>No</button>` : ` · <button class="btn ghost small" data-askdel="${m.id}">Borrar</button>`}</div></div>`).join('');
@@ -495,6 +523,8 @@ function resumenMes(c){
       ${line('Fijos por pagar', fmt(-c.porPagar), pend || 'Todo pagado')}
       ${tot('Dinero libre', c.libre)}
     </div>
+    ${c.tcNext.any ? `<h2>Tarjetas: lo que viene</h2>
+    <div class="card">${[c.tcNext, c.tcNext2].map(m => line('Pagas en ' + mesCorto(m.month), fmt(m.total), m.by.filter(x => x.due && x.due.total).map(x => esc(x.name) + ' ' + fmt(x.due.total)).join(' · '))).join('')}${tot('Comprometido', c.tcNext.total + c.tcNext2.total)}</div>` : ''}
     <h2>Bolsillos (sobres)</h2>
     <div class="card">${sobres}${tot('Saldo según el plan', c.envLeft)}</div>
     <h2>Pagos fijos</h2>
@@ -510,7 +540,7 @@ function resumenMes(c){
 
 function viewReporte(c){
   if (!S.plan) return emptyPlan();
-  const gastos = S.movs.filter(m => m.type === 'gasto');
+  const gastos = S.movs.filter(m => m.type === 'gasto' && m.pay !== 'tc');
   const names = Object.fromEntries(c.p.envelopes.map(e => [e.id, e.name]));
   const plan = Object.fromEntries(c.p.envelopes.map(e => [e.id, e.amount]));
   const by = {};
@@ -528,7 +558,6 @@ function viewReporte(c){
   items.forEach((it, i) => it.col = `hsl(${(i * 47 + 205) % 360} 68% 64%)`);
   const varTotal = c.gastado;
   const total = items.reduce((a,it) => a + it.v, 0);
-  const tarjeta = c.tcMes, debito = varTotal - tarjeta;
   const perDay = Array(c.dim).fill(0);
   gastos.forEach(m => { const d = Number((m.date || '').slice(8, 10)); if (d >= 1 && d <= c.dim) perDay[d - 1] += m.amount; });
   const maxDay = Math.max(...perDay, 1);
@@ -544,7 +573,7 @@ function viewReporte(c){
     ${total ? `
     <h2>En qué usaste el dinero</h2>
     <div class="card" style="padding:14px"><div class="stack">${stack}</div>
-      <div class="note num" style="margin-top:8px">Total ${fmt(total)} · Gastos variables: débito/efectivo ${fmt(debito)}, tarjeta ${fmt(tarjeta)}</div></div>
+      <div class="note num" style="margin-top:8px">Total ${fmt(total)} · Gastos variables ${fmt(varTotal)}${c.tcMes ? ` · Además compraste ${fmt(c.tcMes)} con tarjeta, que se cuenta al pagarla` : ''}</div></div>
     <div class="card">${rows}</div>
     ${varTotal ? `<h2>Gasto por día</h2>
     <div class="card"><div class="days">${perDay.map((v, i) => `<i style="height:${(v / maxDay * 100).toFixed(1)}%" title="Día ${i + 1}: ${fmt(v)}"></i>`).join('')}</div>
@@ -613,7 +642,7 @@ function render(){
   $('#mLabel').textContent = monthName(S.month);
   document.querySelectorAll('nav.tabs button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === S.tab)));
   const c = calc();
-  const v = { hoy:viewHoy, fijos:viewFijos, deudas:viewDeudas, movs:viewMovs, reporte:viewReporte, plan:viewPlan }[S.tab] || viewHoy;
+  const v = { hoy:viewHoy, fijos:viewFijos, tarjetas:viewTarjetas, movs:viewMovs, reporte:viewReporte, plan:viewPlan }[S.tab] || viewHoy;
   const active = document.activeElement && document.activeElement.id;
   $('#main').innerHTML = v(c);
   const csv = $('#csvBtn'); if (csv) csv.hidden = !downloads;
@@ -660,7 +689,7 @@ document.addEventListener('click', e => {
   }
   if (d.askdel) { S.confirmDel = d.askdel; render(); return; }
   if ('nodel' in d) { S.confirmDel = null; render(); return; }
-  if (d.del) { const id = d.del; S.confirmDel = null; S.movs = S.movs.filter(m => m.id !== id); render(); enqueue('mv' + id, () => S.db.collection('movs').doc(id).delete()); toast('Movimiento borrado'); return; }
+  if (d.del) { const id = d.del; S.confirmDel = null; S.movs = S.movs.filter(m => m.id !== id); S.tcMovs = S.tcMovs.filter(m => m.id !== id); render(); enqueue('mv' + id, () => S.db.collection('movs').doc(id).delete()); toast('Movimiento borrado'); return; }
   if ('csv' in d) { exportCsv(); return; }
   // plan
   if (d.padd) { S.planDraft = S.planDraft || structuredClone(S.plan); const item = { id: d.padd.slice(0,3) + '-' + uid(), name: 'Nuevo', amount: 0 }; if (d.padd === 'fixed') item.kind = 'obligacion'; S.planDraft[d.padd].push(item); render(); return; }
@@ -668,7 +697,7 @@ document.addEventListener('click', e => {
   if (d.psplit) { S.planDraft = S.planDraft || structuredClone(S.plan); const f = S.planDraft.fixed[Number(d.psplit)]; f.parts = [{ id: 'p-' + uid(), name: 'Nueva' }]; f.cards = false; render(); return; }
   if (d.partadd) { S.planDraft = S.planDraft || structuredClone(S.plan); S.planDraft.fixed[Number(d.partadd)].parts.push({ id: 'p-' + uid(), name: 'Nueva' }); render(); return; }
   if (d.partdel) { S.planDraft = S.planDraft || structuredClone(S.plan); const [i,j] = d.partdel.split(':').map(Number); S.planDraft.fixed[i].parts.splice(j,1); syncParts(S.planDraft.fixed[i]); render(); return; }
-  if ('psave' in d) { S.plan = S.planDraft; S.planDraft = null; writePlan(S.plan); render(); toast('Plan guardado'); return; }
+  if ('psave' in d) { S.plan = { ...S.planDraft, ...(S.plan?.cards ? { cards: S.plan.cards } : {}) }; S.planDraft = null; writePlan(S.plan); render(); toast('Plan guardado'); return; }
   if ('pcancel' in d) { S.planDraft = null; render(); return; }
   if ('newplan' in d) { S.plan = { incomes:[], fixed:[], envelopes:[], debts:[] }; writePlan(S.plan); S.tab = 'plan'; render(); return; }
   if ('bkcopy' in d) {
@@ -686,20 +715,19 @@ document.addEventListener('click', e => {
     if (o && o.data && S.db && S.db.importAll) { S.db.importAll(o.data); S.tab = 'hoy'; toast('Respaldo restaurado'); return; }
     const pl = o && (o.plan || (o.incomes ? o : null));
     if (!pl || !Array.isArray(pl.incomes) || !Array.isArray(pl.fixed) || !Array.isArray(pl.envelopes)) { toast('No encontré un plan en ese texto.'); return; }
-    S.plan = { incomes: pl.incomes, fixed: pl.fixed, envelopes: pl.envelopes, debts: pl.debts || [], groups: pl.groups || [] }; S.planDraft = null; writePlan(S.plan); S.tab = 'hoy'; render(); toast('Plan importado');
+    S.plan = { incomes: pl.incomes, fixed: pl.fixed, envelopes: pl.envelopes, debts: pl.debts || [], groups: pl.groups || [], ...(pl.cards || S.plan?.cards ? { cards: pl.cards || S.plan.cards } : {}) }; S.planDraft = null; writePlan(S.plan); S.tab = 'hoy'; render(); toast('Plan importado');
     return;
   }
   if ('myplan' in d) {
     if (!S.plan) { S.plan = structuredClone(MY_PLAN); writePlan(S.plan); S.tab = 'hoy'; render(); toast('Plan cargado. Ajusta lo que necesites en Plan.'); }
-    else { S.planDraft = structuredClone(MY_PLAN); S.debtDraft = null; S.tab = 'plan'; render(); window.scrollTo(0,0); toast('Plan listo. Toca Guardar plan para aplicarlo.'); }
+    else { S.planDraft = structuredClone(MY_PLAN); S.tab = 'plan'; render(); window.scrollTo(0,0); toast('Plan listo. Toca Guardar plan para aplicarlo.'); }
     return;
   }
   if ('sample' in d) { S.plan = structuredClone(SAMPLE_PLAN); writePlan(S.plan); S.tab = 'hoy'; render(); toast('Plan de ejemplo cargado. Ajusta las cifras en Plan.'); return; }
-  // deudas
-  if ('dadd' in d) { S.debtDraft = S.debtDraft || structuredClone(S.plan.debts || []); S.debtDraft.push({ id:'deu-' + uid(), name:'Nueva deuda', balance:0, rate:0, payment:0 }); render(); return; }
-  if (d.ddel) { S.debtDraft = S.debtDraft || structuredClone(S.plan.debts || []); S.debtDraft.splice(Number(d.ddel), 1); render(); return; }
-  if ('dsave' in d) { S.plan = { ...S.plan, debts: S.debtDraft }; S.debtDraft = null; writePlan(S.plan); render(); toast('Deudas guardadas'); return; }
-  if ('dcancel' in d) { S.debtDraft = null; render(); return; }
+  // tarjetas
+  if (d.cardoff) { S.cardOff = Number(d.cardoff); render(); return; }
+  if ('ksave' in d) { S.plan = { ...S.plan, cards: S.cardDraft }; S.cardDraft = null; writePlan(S.plan); render(); toast('Tarjetas guardadas'); return; }
+  if ('kcancel' in d) { S.cardDraft = null; render(); return; }
 });
 
 document.addEventListener('input', e => {
@@ -713,28 +741,36 @@ document.addEventListener('input', e => {
     else if (d.f === 'amount') it.amount = parseAmt(el.value); else if (d.f === 'kind') it.kind = el.checked ? 'ahorro' : 'obligacion'; else it.name = el.value;
     showDirty(); return;
   }
-  if (d.d) {
-    S.debtDraft = S.debtDraft || structuredClone(S.plan.debts || []);
-    const it = S.debtDraft[Number(d.d)];
-    if (d.f === 'name') it.name = el.value; else if (d.f === 'rate') it.rate = Number(String(el.value).replace(',', '.')) || 0; else it[d.f] = parseAmt(el.value);
+  if (d.k) {
+    const k = S.cardDraft = S.cardDraft || structuredClone(S.plan.cards || {}); k.cfg ||= {}; k.months ||= {};
+    const id = d.cardId, mes = shiftMonth(S.month, S.cardOff);
+    if (d.k === 'rate') k.usd = parseAmt(el.value);
+    else if (d.k === 'cut') k.cfg[id] = { from: shiftMonth(curMonth(), 1), ...k.cfg[id], cut: Math.min(31, parseAmt(el.value)) };
+    else {
+      const m = (k.months[mes] ||= {}), x = (m[id] ||= {});
+      if (d.k === 'usd') x.usd = Number(el.value.trim().replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.')) || 0;
+      else if (d.k === 'ext') x.ext = el.value.trim() ? parseAmt(el.value) : null;
+      else x.cop = parseAmt(el.value);
+    }
     showDirty(); return;
   }
 });
 // Mostrar botones de guardar sin redibujar mientras se escribe
-function showDirty(){ if (!document.querySelector('[data-psave],[data-dsave]')) { const a = document.createElement('div'); a.className = 'actions'; a.innerHTML = S.tab === 'plan' ? '<button class="btn" data-psave>Guardar plan</button><button class="btn ghost" data-pcancel>Descartar cambios</button>' : '<button class="btn" data-dsave>Guardar deudas</button><button class="btn ghost" data-dcancel>Descartar</button>'; $('#main .view').appendChild(a); } }
+function showDirty(){ if (!document.querySelector('[data-psave],[data-ksave]')) { const a = document.createElement('div'); a.className = 'actions'; a.innerHTML = S.tab === 'plan' ? '<button class="btn" data-psave>Guardar plan</button><button class="btn ghost" data-pcancel>Descartar cambios</button>' : '<button class="btn" data-ksave>Guardar tarjetas</button><button class="btn ghost" data-kcancel>Descartar</button>'; $('#main .view').appendChild(a); } }
 
 $('#prevM').onclick = () => setMonth(shiftMonth(S.month, -1));
 $('#nextM').onclick = () => setMonth(shiftMonth(S.month, 1));
 
 /* ---------- hoja de registro ---------- */
-function openSheet(){ $('#scrim').hidden = false; $('#sheet').hidden = false; $('#fdate').value = S.month === curMonth() ? today() : S.month + '-01'; renderCats(); setTimeout(() => $('#amt').focus(), 50); }
+function openSheet(){ $('#scrim').hidden = false; $('#sheet').hidden = false; $('#fdate').value = S.month === curMonth() ? today() : S.month + '-01'; renderCats(); renderCards(); setTimeout(() => $('#amt').focus(), 50); }
 function closeSheet(){ $('#scrim').hidden = true; $('#sheet').hidden = true; $('#amt').value = ''; $('#fnote').value = ''; }
 $('#fab').onclick = openSheet; $('#cancel').onclick = closeSheet; $('#scrim').onclick = closeSheet;
 $('#amt').addEventListener('input', e => { const v = parseAmt(e.target.value); e.target.value = v ? '$' + v.toLocaleString('es-CO') : ''; });
 document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => { const add = Number(b.dataset.add); const v = add ? parseAmt($('#amt').value) + add : 0; $('#amt').value = v ? '$' + v.toLocaleString('es-CO') : ''; });
 $('#cats').addEventListener('click', e => { const b = e.target.closest('[data-cat]'); if (!b) return; S.cat = b.dataset.cat; store.set('cat', S.cat); renderCats(); });
 function tcParts(){ const g = (S.plan?.fixed || []).find(f => isCards(f)); return g ? g.parts : []; }
-function renderCards(){ const box = $('#cards'); box.hidden = S.pay !== 'tc'; if (S.pay !== 'tc') return; const cards = tcParts(); if (!cards.some(x => x.id === S.card)) S.card = cards[0]?.id || null; box.innerHTML = cards.map(x => `<button type="button" class="chip" data-card="${x.id}" aria-pressed="${S.card===x.id}">${esc(x.name)}</button>`).join(''); }
+function renderCards(){ const box = $('#cards'); box.hidden = S.pay !== 'tc'; if (S.pay !== 'tc') return; const cards = tcParts(); if (!cards.some(x => x.id === S.card)) S.card = cards[0]?.id || null; box.innerHTML = cards.map(x => `<button type="button" class="chip" data-card="${x.id}" aria-pressed="${S.card===x.id}">${esc(x.name)}</button>`).join('') + `<span class="note" style="flex:1 1 100%">${cardCut(S.card) ? 'Se paga en ' + monthName(payMonth($('#fdate').value || today(), cardCut(S.card))).toLowerCase() + '. No sale de tus bolsillos de este mes.' : 'Esta tarjeta no tiene fecha de corte. Ponla en Tarjetas.'}</span>`; }
+$('#fdate').addEventListener('change', renderCards);
 function setPay(v){ S.pay = v; $('#pDeb').setAttribute('aria-pressed', String(v==='debito')); $('#pTc').setAttribute('aria-pressed', String(v==='tc')); renderCards(); }
 $('#pDeb').onclick = () => setPay('debito'); $('#pTc').onclick = () => setPay('tc');
 $('#cards').addEventListener('click', e => { const b = e.target.closest('[data-card]'); if (!b) return; S.card = b.dataset.card; renderCards(); });
@@ -750,10 +786,11 @@ $('#sheet').addEventListener('submit', async e => {
   if (S.type === 'gasto' && S.pay === 'tc') { const cards = tcParts(); const cd = cards.find(x => x.id === S.card); mov.pay = 'tc'; if (cd) { mov.card = cd.id; mov.cardName = cd.name; } } else if (S.type === 'gasto') mov.pay = 'debito';
   const ref = S.db.collection('movs').doc();
   if (mov.month === S.month) { S.movs = [...S.movs, { id: ref.id, ...mov }]; }
+  if (mov.pay === 'tc') S.tcMovs = [...S.tcMovs, { id: ref.id, ...mov }];
   closeSheet(); render();
   const c = calc(); const env = c.env.find(x => x.id === mov.cat);
   if (mov.pay === 'tc') { setPay('debito'); }
-  toast(mov.pay === 'tc' ? `Compra con tarjeta registrada. Aparta ${fmt(amount)} para pagarla completa.` : mov.type === 'ingreso' ? `Ingreso de ${fmt(amount)} registrado` : env ? `Listo. Quedan ${fmt(env.left)} en ${env.name}` : `Registrado ${fmt(amount)} sin sobre`);
+  toast(mov.pay === 'tc' ? (cardCut(mov.card) ? `Compra registrada. La pagas en ${mesCorto(payMonth(date, cardCut(mov.card)))}.` : 'Compra registrada. Falta la fecha de corte de esa tarjeta.') : mov.type === 'ingreso' ? `Ingreso de ${fmt(amount)} registrado` : env ? `Listo. Quedan ${fmt(env.left)} en ${env.name}` : `Registrado ${fmt(amount)} sin sobre`);
   enqueue('mv' + ref.id, () => ref.set(mov));
 });
 
@@ -768,18 +805,13 @@ async function exportCsv(){
 
 /* ---------- datos ---------- */
 function setMonth(m){
-  S.month = m; S.open = null; S.mdoc = { received:{}, paid:{}, parts:{} }; S.movs = []; S.prevMovs = [];
+  S.month = m; S.open = null; S.mdoc = { received:{}, paid:{}, parts:{} }; S.movs = [];
   render(); subscribeMonth();
 }
 function subscribeMonth(){
   if (!S.db) return;
-  if (unsubMonth) unsubMonth(); if (unsubMovs) unsubMovs(); if (unsubPrev) unsubPrev();
+  if (unsubMonth) unsubMonth(); if (unsubMovs) unsubMovs();
   const m = S.month;
-  unsubPrev = S.db.collection('movs').where('month', '==', shiftMonth(S.month, -1)).onSnapshot(snap => {
-    if (m !== S.month) return;
-    S.prevMovs = snap.docs.map(x => ({ id: x.id, ...x.data() }));
-    render();
-  }, err => console.warn('prev', err));
   unsubMonth = S.db.doc('months/' + m).onSnapshot(snap => {
     if (m !== S.month) return;
     const d = snap.exists ? snap.data() : {};
@@ -805,6 +837,10 @@ function subscribeMonth(){
     if (S.plan) { S.plan.incomes ||= []; S.plan.fixed ||= []; S.plan.envelopes ||= []; S.plan.debts ||= []; }
     render();
   }, err => { console.warn('plan', err); render(); });
+  unsubTc = db.collection('movs').where('pay', '==', 'tc').onSnapshot(snap => {
+    S.tcMovs = snap.docs.map(x => ({ id: x.id, ...x.data() })).filter(m => m.type === 'gasto' && m.date);
+    render();
+  }, err => console.warn('tarjetas', err));
   subscribeMonth();
   if (inClaude) { try { downloads = await window.claude.use('downloads'); } catch {} }
   if (!downloads) downloads = localDownloads;
