@@ -296,8 +296,15 @@ function calc(){
   const ingEsperado = p.incomes.reduce((a,i) => a + (rec[i.id] ?? i.amount), 0) + extraIng;
   const fijoPlan = p.fixed.reduce((a,f) => a + f.amount, 0);
   const st = Object.fromEntries(p.fixed.map(f => [f.id, fixState(f)]));
-  const fijoEsperado = p.fixed.reduce((a,f) => a + (st[f.id].complete ? st[f.id].sum : Math.max(f.amount, st[f.id].sum)), 0);
+  // Lo que falta pagar de un fijo: si está dividido, el valor planeado de las partes sin marcar.
+  const pendFijo = f => {
+    const s = st[f.id]; if (s.complete) return 0;
+    const falta = (f.parts || []).filter(x => s.pp[x.id] == null).reduce((a,x) => a + (x.amount || 0), 0);
+    return falta || Math.max(0, f.amount - s.sum);
+  };
   const fijoPagado = p.fixed.reduce((a,f) => a + st[f.id].sum, 0);
+  const porPagar = p.fixed.reduce((a,f) => a + pendFijo(f), 0);
+  const fijoEsperado = fijoPagado + porPagar;
   const fijoSalida = p.fixed.reduce((a,f) => a + st[f.id].raw, 0);
   const tcMes = gastos.filter(m => m.pay === 'tc').reduce((a,m) => a + m.amount, 0);
   const spentBy = {}; gastos.forEach(m => spentBy[m.cat] = (spentBy[m.cat]||0) + m.amount);
@@ -316,11 +323,22 @@ function calc(){
   const envPos = env.reduce((a,e) => a + Math.max(0, e.left), 0);
   const envOver = env.reduce((a,e) => a + Math.max(0, -e.left), 0);
   const envLeft = envPos - envOver; // disponible real: saldo de unos sobres menos lo que se pasaron otros
-  const perDay = daysLeft ? Math.max(0, envLeft) / daysLeft : 0;
+  // Dinero libre: lo que entra menos fijos (pagados y pendientes) menos lo gastado, incluidas compras con tarjeta.
+  const porRecibir = p.incomes.reduce((a,i) => a + (rec[i.id] == null ? i.amount : 0), 0);
+  const libre = ingEsperado - fijoEsperado - gastado;
+  const real = Math.min(envLeft, libre); // nunca más de lo que hay, ni más de lo que dicen los sobres
+  const falta = Math.max(0, envLeft - libre);
+  const motivos = [
+    ['Tu plan reparte más de lo que entra', envPlan + fijoPlan - ingPlan],
+    ['Fijos más caros que el plan', fijoEsperado - fijoPlan],
+    ['Ingresos menores que el plan', ingPlan - ingEsperado],
+    ['Gastos sin sobre', sinSobre],
+  ];
+  const perDay = daysLeft ? Math.max(0, real) / daysLeft : 0;
   const ahorroItems = p.fixed.filter(f => f.kind === 'ahorro');
   const ahorroPlan = ahorroItems.reduce((a,f) => a + f.amount, 0);
   const ahorroHecho = ahorroItems.reduce((a,f) => a + (paid[f.id] || 0), 0);
-  return { p, rec, paid, st, tcMes, ingPlan, ingRecib, ingEsperado, extraIng, fijoPlan, fijoEsperado, fijoPagado, env, envPlan, sinSobre, gastado, cierre, caja, dim, dayNow, daysLeft, envLeft, perDay, ahorroPlan, ahorroHecho, isCur, envPos, envOver };
+  return { p, rec, paid, st, tcMes, ingPlan, ingRecib, ingEsperado, extraIng, fijoPlan, fijoEsperado, fijoPagado, env, envPlan, sinSobre, gastado, cierre, caja, dim, dayNow, daysLeft, envLeft, perDay, ahorroPlan, ahorroHecho, isCur, envPos, envOver, pendFijo, porPagar, porRecibir, libre, real, falta, motivos };
 }
 
 /* ---------- vistas ---------- */
@@ -333,30 +351,31 @@ function viewHoy(c){
     const pill = r > 1 ? `<span class="pill bad">Pasado ${fmt(-e.left)}</span>` : `<span class="pill ${cls==='warn'?'warn':'ok'}">Quedan ${fmt(e.left)}</span>`;
     return `<div class="row"><div class="name">${esc(e.name)}</div>${pill}
       <div class="bar ${cls}"><i style="width:${Math.min(100, r*100).toFixed(1)}%"></i>${c.isCur ? `<b style="left:${(pace*100).toFixed(1)}%"></b>` : ''}</div>
-      <div class="meta num">${fmt(e.spent)} de ${fmt(e.amount)}${c.daysLeft && e.left > 0 ? ` · ≈ ${fmt(e.left / c.daysLeft)} por día` : ''}</div></div>`;
+      <div class="meta num">${fmt(e.spent)} de ${fmt(e.amount)}${c.daysLeft && e.left > 0 && !c.falta ? ` · ≈ ${fmt(e.left / c.daysLeft)} por día` : ''}</div></div>`;
   }).join('');
   const pendF = c.p.fixed.filter(f => !c.st[f.id].complete);
   const pendI = c.p.incomes.filter(i => c.rec[i.id] == null);
-  const heroLbl = c.daysLeft ? 'Disponible real en tus sobres' : 'Mes cerrado';
-  const heroVal = c.daysLeft ? fmt(c.envLeft) : fmt(c.cierre);
-  const heroSub = c.daysLeft ? `para ${c.daysLeft} día${c.daysLeft>1?'s':''}${c.isCur ? ' (incluye hoy)' : ''}.${c.envOver ? ` Sobres con saldo ${fmt(c.envPos)} menos sobres pasados ${fmt(c.envOver)}.` : ' Abajo ves cuánto te toca por día en cada sobre.'}` : 'Resultado final del mes (ingresos − fijos − variables)';
+  const heroLbl = c.daysLeft ? 'Disponible real para gastar' : 'Mes cerrado';
+  const heroVal = c.daysLeft ? fmt(c.real) : fmt(c.cierre);
+  const heroSub = c.daysLeft ? `${fmt(c.perDay)} por día para ${c.daysLeft} día${c.daysLeft>1?'s':''}${c.isCur ? ' (incluye hoy)' : ''}. Ya descuenta los fijos por pagar${c.porRecibir ? ` y cuenta con ${fmt(c.porRecibir)} por recibir` : ''}.` : 'Resultado final del mes (ingresos − fijos − variables)';
   const cierreCls = c.cierre < 0 ? 'bad' : 'ok';
   return `<section class="view">
-    <div class="hero${c.daysLeft && c.envLeft < 0 ? ' neg' : ''}"><div class="lbl">${heroLbl}</div><div class="big num">${heroVal}</div><div class="sub">${heroSub}</div></div>
+    <div class="hero${c.daysLeft && c.real < 0 ? ' neg' : ''}"><div class="lbl">${heroLbl}</div><div class="big num">${heroVal}</div><div class="sub">${heroSub}</div></div>
     <div class="tiles">
-      <div class="tile"><div class="lbl">Cierre proyectado</div><div class="val num" style="color:var(--${cierreCls})">${fmt(c.cierre)}</div><div class="hint">después de ahorrar</div></div>
+      <div class="tile"><div class="lbl">Cierre proyectado</div><div class="val num" style="color:var(--${cierreCls})">${fmt(c.cierre)}</div><div class="hint">si gastas todos los sobres</div></div>
       <div class="tile"><div class="lbl">Ahorro del mes</div><div class="val num">${fmt(c.ahorroHecho)}</div><div class="hint">de ${fmt(c.ahorroPlan)}</div></div>
       <div class="tile"><div class="lbl">Caja estimada</div><div class="val num">${fmt(c.caja)}</div><div class="hint">recibido − pagado − gastado</div></div>
     </div>
     ${c.tcMes ? `<div class="callout"><strong>Compras con tarjeta este mes: ${fmt(c.tcMes)}.</strong> Ya salieron de tus sobres. Aparta ese valor hoy en un bolsillo y paga la tarjeta completa cuando llegue el extracto, sin diferir. El próximo mes la app lo descuenta del pago de esa tarjeta para no contarlo dos veces.</div>` : ''}
     ${c.sinSobre ? `<div class="callout"><strong>Gastos sin sobre: ${fmt(c.sinSobre)}.</strong> Salen directo del margen. Si se repiten, crea un sobre en Plan.</div>` : ''}
-    ${c.cierre < 0 ? `<div class="callout"><strong>El plan no cierra.</strong> Faltan ${fmt(-c.cierre)} este mes. Revisa si falta un ingreso por recibir o baja algún sobre.</div>` : ''}
+    ${c.daysLeft && c.falta ? `<div class="callout"><strong>Tus sobres dicen ${fmt(c.envLeft)}, pero te faltan ${fmt(c.falta)} para cubrirlos.</strong> En Reporte ves de dónde sale la diferencia.</div>` : ''}
+    ${c.cierre < 0 && !(c.daysLeft && c.falta) ? `<div class="callout"><strong>El plan no cierra.</strong> Faltan ${fmt(-c.cierre)} este mes. Revisa si falta un ingreso por recibir o baja algún sobre.</div>` : ''}
     <h2>Sobres del mes</h2>
     <div class="card">${envRows || '<div class="empty">Sin sobres. Créalos en Plan.</div>'}</div>
     <h2>Pendiente este mes</h2>
     <div class="card">
       <div class="row rowbtn" data-go="fijos"><div class="name">Por recibir</div><div class="amt num">${fmt(pendI.reduce((a,i)=>a+i.amount,0))}</div><div class="meta">${pendI.length ? pendI.map(i=>esc(i.name)).join(' · ') : 'Todo recibido'}</div></div>
-      <div class="row rowbtn" data-go="fijos"><div class="name">Por pagar</div><div class="amt num">${fmt(pendF.reduce((a,f)=>a+Math.max(0, f.amount - c.st[f.id].sum),0))}</div><div class="meta">${pendF.length ? pendF.map(f=>esc(f.name)).join(' · ') : 'Todo pagado'}</div></div>
+      <div class="row rowbtn" data-go="fijos"><div class="name">Por pagar</div><div class="amt num">${fmt(c.porPagar)}</div><div class="meta">${pendF.length ? pendF.map(f=>esc(f.name)).join(' · ') : 'Todo pagado'}</div></div>
     </div>
   </section>`;
 }
@@ -449,6 +468,46 @@ function viewMovs(c){
   </section>`;
 }
 
+// Resumen del mes: disponible real, bolsillos, fijos y la cuenta completa.
+function resumenMes(c){
+  const line = (n, v, meta, cls) => `<div class="row"><div class="name">${n}</div><div class="amt num"${cls ? ` style="color:var(--${cls})"` : ''}>${v}</div>${meta ? `<div class="meta">${meta}</div>` : ''}</div>`;
+  const tot = (n, v) => `<div class="sum"><span>${n}</span><span class="num">${fmt(v)}</span></div>`;
+  const abierto = c.daysLeft > 0, val = abierto ? c.real : c.libre;
+  const pend = c.p.fixed.filter(f => !c.st[f.id].complete).map(f => {
+    const ps = (f.parts || []).filter(x => c.st[f.id].pp[x.id] == null);
+    return esc(ps.length ? ps.map(x => x.name).join(', ') : f.name) + ' ' + fmt(c.pendFijo(f));
+  }).join(' · ');
+  const dif = c.fijoEsperado - c.fijoPlan;
+  const sobres = c.env.filter(e => e.amount || e.spent).map(e => line(esc(e.name), fmt(e.left), `Gastado ${fmt(e.spent)} de ${fmt(e.amount)}`, e.left < 0 ? 'bad' : '')).join('');
+  return `<div class="hero${val < 0 ? ' neg' : ''}"><div class="lbl">${abierto ? 'Disponible real para gastar' : 'Resultado del mes'}</div><div class="big num">${fmt(val)}</div>
+      <div class="sub">${abierto ? `${fmt(c.perDay)} por día para ${c.daysLeft} día${c.daysLeft > 1 ? 's' : ''}${c.isCur ? ' (incluye hoy)' : ''}` : 'Ingresos − fijos − gastos'}</div></div>
+    <div class="tiles">
+      <div class="tile"><div class="lbl">Plan bolsillos</div><div class="val num">${fmt(c.envPlan)}</div><div class="hint">para gastar en el mes</div></div>
+      <div class="tile"><div class="lbl">Gastado</div><div class="val num">${fmt(c.gastado)}</div><div class="hint">en variables</div></div>
+      <div class="tile"><div class="lbl">Fijos pagados</div><div class="val num">${fmt(c.fijoPagado)}</div><div class="hint">plan ${fmt(c.fijoPlan)}</div></div>
+    </div>
+    <h2>La cuenta del mes</h2>
+    <div class="card">
+      ${line('Recibido', fmt(c.ingRecib))}
+      ${c.porRecibir ? line('Por recibir', '+' + fmt(c.porRecibir)) : ''}
+      ${line('Fijos pagados', fmt(-c.fijoPagado))}
+      ${line('Gastado en variables', fmt(-c.gastado))}
+      ${line('Fijos por pagar', fmt(-c.porPagar), pend || 'Todo pagado')}
+      ${tot('Dinero libre', c.libre)}
+    </div>
+    <h2>Bolsillos (sobres)</h2>
+    <div class="card">${sobres}${tot('Saldo según el plan', c.envLeft)}</div>
+    <h2>Pagos fijos</h2>
+    <div class="card">
+      ${line('Plan', fmt(c.fijoPlan))}
+      ${line('Pagado', fmt(c.fijoPagado))}
+      ${line('Por pagar', fmt(c.porPagar))}
+      ${tot(dif > 0 ? 'Por encima del plan' : dif < 0 ? 'Por debajo del plan' : 'Diferencia con el plan', Math.abs(dif))}
+    </div>
+    ${abierto && c.falta ? `<h2>Por qué no puedes gastar todo el saldo</h2>
+    <div class="card">${c.motivos.filter(x => Math.round(x[1])).map(([n, v]) => v > 0 ? line(n, fmt(v)) : line(n.startsWith('Tu plan') ? 'Margen libre de tu plan' : n.startsWith('Fijos') ? 'Fijos más baratos que el plan' : 'Ingresos mayores que el plan', fmt(v), '', 'ok')).join('')}${tot('Falta para cubrir los bolsillos', c.falta)}</div>` : ''}`;
+}
+
 function viewReporte(c){
   if (!S.plan) return emptyPlan();
   const gastos = S.movs.filter(m => m.type === 'gasto');
@@ -481,11 +540,7 @@ function viewReporte(c){
       <div class="meta num">${pct}% del total${it.fixed ? (it.detail ? ' · ' + esc(it.detail) : '') : ''}${pl ? ` · plan ${fmt(pl)} (${Math.round(it.v / pl * 100)}%)` : ''}</div></div>`;
   }).join('');
   return `<section class="view">
-    <div class="tiles">
-      <div class="tile"><div class="lbl">Ingresos</div><div class="val num">${fmt(c.ingEsperado)}</div></div>
-      <div class="tile"><div class="lbl">Gastado</div><div class="val num">${fmt(varTotal)}</div><div class="hint">en variables</div></div>
-      <div class="tile"><div class="lbl">Cierre</div><div class="val num" style="color:var(--${c.cierre < 0 ? 'bad' : 'ok'})">${fmt(c.cierre)}</div></div>
-    </div>
+    ${resumenMes(c)}
     ${total ? `
     <h2>En qué usaste el dinero</h2>
     <div class="card" style="padding:14px"><div class="stack">${stack}</div>
@@ -526,6 +581,7 @@ function viewPlan(c){
       <div class="tile"><div class="lbl">Fijos + sobres</div><div class="val num">${fmt(sF+sE)}</div></div>
       <div class="tile"><div class="lbl">Margen libre</div><div class="val num" style="color:var(--${m<0?'bad':'ok'})">${fmt(m)}</div><div class="hint">colchón sin asignar</div></div>
     </div>
+    ${m < 0 ? `<div class="callout"><strong>Tu plan supera tus ingresos por ${fmt(-m)}.</strong> Baja algún sobre o pago fijo: ese dinero no existe.</div>` : ''}
     <h2>Ingresos fijos</h2><div class="card">${editList(p.incomes,'incomes')}<div class="sum"><span>Total</span><span class="num">${fmt(sI)}</span></div></div>
     <button class="btn ghost small" data-padd="incomes">+ Ingreso</button>
     <h2>Pagos fijos y ahorro</h2><div class="card">${editList(p.fixed,'fixed',true)}<div class="sum"><span>Total</span><span class="num">${fmt(sF)}</span></div></div>
